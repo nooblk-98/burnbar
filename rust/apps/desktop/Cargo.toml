@@ -31,5 +31,10 @@ tauri-plugin-notification = "2"
 tauri-plugin-opener = "2"
 tauri-plugin-single-instance = "2"
 
+# `gdk::set_allowed_backends` must be called before Tauri initialises GTK; it
+# keeps the popup on XWayland without mutating GDK_BACKEND for the process.
+[target.'cfg(target_os = "linux")'.dependencies]
+gdk = "0.18"
+
 [dev-dependencies]
 serde_json.workspace = true
