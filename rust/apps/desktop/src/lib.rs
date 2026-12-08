@@ -24,6 +24,46 @@ use tauri_plugin_notification::NotificationExt;
 
 const MAIN_WINDOW: &str = "main";
 
+/// Wayland compositors ignore client-requested window positions, so the tray
+/// popup opens wherever the compositor centres it instead of beside the tray.
+/// When the session is Wayland but XWayland is available (`DISPLAY` is set),
+/// tell GDK to use X11 so `set_position` works again. A `GDK_BACKEND` the user
+/// set always wins, and a Wayland-only session is left alone: the app still
+/// starts, with the compositor deciding where the popup goes.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn gdk_backend_for_session(
+    linux: bool,
+    wayland_display: Option<&str>,
+    display: Option<&str>,
+    gdk_backend: Option<&str>,
+) -> Option<&'static str> {
+    let wayland_session = wayland_display.is_some_and(|value| !value.is_empty());
+    let xwayland_available = display.is_some_and(|value| !value.is_empty());
+    let user_choice = gdk_backend.is_some_and(|value| !value.is_empty());
+    (linux && wayland_session && xwayland_available && !user_choice).then_some("x11")
+}
+
+/// Runs before Tauri's event loop initialises GTK. Setting GDK's allowed
+/// backends directly, rather than via `GDK_BACKEND`, keeps the choice out of
+/// the environment WebKit and other child processes inherit.
+#[cfg(target_os = "linux")]
+fn select_gtk_backend() {
+    let wayland_display = std::env::var("WAYLAND_DISPLAY").ok();
+    let display = std::env::var("DISPLAY").ok();
+    let gdk_backend = std::env::var("GDK_BACKEND").ok();
+    if let Some(backend) = gdk_backend_for_session(
+        true,
+        wayland_display.as_deref(),
+        display.as_deref(),
+        gdk_backend.as_deref(),
+    ) {
+        gdk::set_allowed_backends(backend);
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn select_gtk_backend() {}
+
 pub struct AppState {
     service: Mutex<Service>,
     /// Bumped whenever a popup is shown manually; a stale auto-hide timer is
@@ -56,6 +96,10 @@ pub struct UpdateInfo {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    // Must happen before `tauri::Builder` creates the event loop and GTK is
+    // initialised, otherwise the backend has already been chosen.
+    select_gtk_backend();
+
     let args: Vec<String> = std::env::args().collect();
     let demo = args.iter().any(|arg| arg == "--demo")
         || std::env::var("BURNBAR_DEMO")
@@ -1407,6 +1451,52 @@ mod tests {
                 y: 762,
                 tail_top: false,
             }
+        );
+    }
+
+    #[test]
+    fn wayland_with_xwayland_selects_x11_for_window_positioning() {
+        assert_eq!(
+            gdk_backend_for_session(true, Some("wayland-0"), Some(":0"), None),
+            Some("x11")
+        );
+        // An empty GDK_BACKEND is the same as unset for GDK.
+        assert_eq!(
+            gdk_backend_for_session(true, Some("wayland-0"), Some(":0"), Some("")),
+            Some("x11")
+        );
+    }
+
+    #[test]
+    fn wayland_without_xwayland_is_left_to_the_compositor() {
+        assert_eq!(
+            gdk_backend_for_session(true, Some("wayland-0"), None, None),
+            None
+        );
+        assert_eq!(
+            gdk_backend_for_session(true, Some("wayland-0"), Some(""), None),
+            None
+        );
+    }
+
+    #[test]
+    fn an_explicit_gdk_backend_is_respected() {
+        assert_eq!(
+            gdk_backend_for_session(true, Some("wayland-0"), Some(":0"), Some("wayland")),
+            None
+        );
+        assert_eq!(
+            gdk_backend_for_session(true, Some("wayland-0"), Some(":0"), Some("x11")),
+            None
+        );
+    }
+
+    #[test]
+    fn x11_and_other_platforms_keep_their_backend() {
+        assert_eq!(gdk_backend_for_session(true, None, Some(":0"), None), None);
+        assert_eq!(
+            gdk_backend_for_session(false, Some("wayland-0"), Some(":0"), None),
+            None
         );
     }
 
