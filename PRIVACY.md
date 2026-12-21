@@ -28,9 +28,13 @@ BurnBar uses the existing provider logins and never asks for a password.
 
 Reads the OAuth token Claude Code stores in `~/.claude/.credentials.json`
 (`CLAUDE_CONFIG_DIR` if set) and requests
-`https://api.anthropic.com/api/oauth/usage` over HTTPS. When the access token
+`https://api.anthropic.com/api/oauth/usage` over HTTPS. On macOS, where Claude
+Code keeps its login in the `Claude Code-credentials` login-keychain item
+instead, BurnBar reads that item through `/usr/bin/security` when the file is
+absent and `CLAUDE_CONFIG_DIR` is not set. When the access token
 expires, BurnBar sends the stored refresh token to Anthropic over HTTPS and
-saves the rotated tokens to that credential file. The usage response supplies
+saves the rotated tokens back to the same file or keychain item, keeping its
+other fields. The usage response supplies
 quota percentages, reset times and the product breakdown. Claude Code handles
 the initial sign-in.
 

@@ -46,26 +46,247 @@ impl std::fmt::Display for FetchError {
 
 impl std::error::Error for FetchError {}
 
+/// The folder named by `CLAUDE_CONFIG_DIR`, when it is set.
+fn custom_config_dir() -> Option<PathBuf> {
+    std::env::var_os("CLAUDE_CONFIG_DIR")
+        .filter(|dir| !dir.is_empty())
+        .map(PathBuf::from)
+}
+
 /// Claude Code's configuration folder.
 fn claude_dir() -> PathBuf {
-    if let Some(dir) = std::env::var_os("CLAUDE_CONFIG_DIR") {
-        if !dir.is_empty() {
-            return PathBuf::from(dir);
-        }
-    }
-    dirs::home_dir()
-        .unwrap_or_else(|| PathBuf::from("."))
-        .join(".claude")
+    custom_config_dir().unwrap_or_else(|| {
+        dirs::home_dir()
+            .unwrap_or_else(|| PathBuf::from("."))
+            .join(".claude")
+    })
 }
 
 fn credentials_path() -> PathBuf {
     claude_dir().join(".credentials.json")
 }
 
+/// Where Claude Code keeps its login.
+enum Store {
+    /// `.credentials.json` in Claude Code's configuration folder.
+    File(PathBuf),
+    /// A generic-password item in the login Keychain, named by its service.
+    /// Claude Code on macOS keeps its login there instead of in a file.
+    #[cfg(target_os = "macos")]
+    Keychain(String),
+}
+
+impl Store {
+    fn load(&self) -> Result<Value, String> {
+        match self {
+            Store::File(path) => read_credentials(path),
+            #[cfg(target_os = "macos")]
+            Store::Keychain(service) => keychain::load(service),
+        }
+    }
+
+    /// Checked before a renewal: renewing replaces the refresh token, so it
+    /// must not start unless the renewed login can be saved.
+    #[cfg_attr(not(target_os = "macos"), allow(unused_variables))]
+    fn check_can_save(&self, credentials: &Value) -> Result<(), String> {
+        match self {
+            Store::File(_) => Ok(()),
+            #[cfg(target_os = "macos")]
+            Store::Keychain(service) => keychain::check_fits(service, credentials),
+        }
+    }
+
+    fn save(&self, credentials: &Value) -> Result<(), String> {
+        match self {
+            Store::File(path) => write_credentials(path, credentials),
+            #[cfg(target_os = "macos")]
+            Store::Keychain(service) => keychain::save(service, credentials),
+        }
+    }
+}
+
+/// The file wins when it exists. Otherwise, on macOS, the login is in the
+/// Keychain. With `CLAUDE_CONFIG_DIR` set, Claude Code names its Keychain
+/// item differently, so only the file in that folder is used.
+fn credentials_store() -> Store {
+    let path = credentials_path();
+    #[cfg(target_os = "macos")]
+    if !path.exists() && custom_config_dir().is_none() {
+        return Store::Keychain(keychain::SERVICE.into());
+    }
+    Store::File(path)
+}
+
 fn read_credentials(path: &Path) -> Result<Value, String> {
     let body = std::fs::read(path)
         .map_err(|_| format!("no Claude Code login found ({})", path.display()))?;
     serde_json::from_slice(&body).map_err(|_| "Claude Code credentials file is invalid".to_string())
+}
+
+fn write_credentials(path: &Path, credentials: &Value) -> Result<(), String> {
+    let body = serde_json::to_vec(credentials).map_err(|_| "could not save Claude login")?;
+    let temporary = path.with_extension(format!("burnbar-{}.tmp", std::process::id()));
+    let saved = (|| -> std::io::Result<()> {
+        use std::io::Write;
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temporary)?;
+        file.write_all(&body)?;
+        file.sync_all()?;
+        std::fs::rename(&temporary, path)
+    })();
+    if saved.is_err() {
+        let _ = std::fs::remove_file(&temporary);
+    }
+    saved.map_err(|_| "could not save Claude login".to_string())
+}
+
+/// Claude Code's login in the macOS login Keychain, read and written through
+/// `/usr/bin/security` as Claude Code itself does. The item's access list
+/// already trusts that tool, so macOS shows no Keychain prompt. Secrets go
+/// through stdin, never the command line, where other processes could see them.
+#[cfg(target_os = "macos")]
+mod keychain {
+    use serde_json::Value;
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    /// The generic-password item Claude Code writes on macOS.
+    pub const SERVICE: &str = "Claude Code-credentials";
+    const SECURITY: &str = "/usr/bin/security";
+    /// `security -i` silently truncates input lines longer than about 4 KB.
+    const MAX_LINE: usize = 4000;
+    /// Room for a renewal's tokens to be longer than the ones they replace.
+    const RENEWAL_HEADROOM: usize = 512;
+
+    pub fn load(service: &str) -> Result<Value, String> {
+        let output = Command::new(SECURITY)
+            .args(["find-generic-password", "-s", service, "-w"])
+            .stdin(Stdio::null())
+            .output()
+            .map_err(|_| "could not read the macOS Keychain".to_string())?;
+        if !output.status.success() {
+            return Err(
+                "no Claude Code login found in the macOS Keychain - run `claude` to sign in".into(),
+            );
+        }
+        parse_secret(&output.stdout)
+    }
+
+    /// `security -w` prints the secret as text, or as hex when it is not printable.
+    pub(super) fn parse_secret(stdout: &[u8]) -> Result<Value, String> {
+        let invalid = || "Claude Code Keychain login is invalid".to_string();
+        let text = String::from_utf8_lossy(stdout);
+        let text = text.trim();
+        if let Ok(value) = serde_json::from_str(text) {
+            return Ok(value);
+        }
+        let bytes = decode_hex(text).ok_or_else(invalid)?;
+        serde_json::from_slice(&bytes).map_err(|_| invalid())
+    }
+
+    fn decode_hex(text: &str) -> Option<Vec<u8>> {
+        if text.is_empty() || text.len() % 2 != 0 {
+            return None;
+        }
+        (0..text.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(text.get(i..i + 2)?, 16).ok())
+            .collect()
+    }
+
+    /// The item's account, so an update replaces the item Claude Code reads.
+    fn account(service: &str) -> Result<String, String> {
+        let output = Command::new(SECURITY)
+            .args(["find-generic-password", "-s", service])
+            .stdin(Stdio::null())
+            .output()
+            .map_err(|_| "could not read the macOS Keychain".to_string())?;
+        let attributes = String::from_utf8_lossy(&output.stdout);
+        parse_account(&attributes)
+            .ok_or_else(|| "could not find the Claude Code Keychain item's account".to_string())
+    }
+
+    pub(super) fn parse_account(attributes: &str) -> Option<String> {
+        attributes.lines().find_map(|line| {
+            let value = line
+                .trim()
+                .strip_prefix("\"acct\"<blob>=\"")?
+                .strip_suffix('"')?;
+            Some(value.to_string())
+        })
+    }
+
+    /// One quoted argument of a `security -i` command line.
+    pub(super) fn quote(value: &str) -> Result<String, String> {
+        if value.contains(['\n', '\r', '\0']) {
+            return Err("could not save Claude login to the macOS Keychain".into());
+        }
+        Ok(format!(
+            "\"{}\"",
+            value.replace('\\', "\\\\").replace('"', "\\\"")
+        ))
+    }
+
+    /// The `security -i` line that replaces the item's secret with `credentials`.
+    pub(super) fn update_command(
+        service: &str,
+        account: &str,
+        credentials: &Value,
+    ) -> Result<String, String> {
+        let body = serde_json::to_string(credentials)
+            .map_err(|_| "could not save Claude login to the macOS Keychain".to_string())?;
+        Ok(format!(
+            "add-generic-password -U -a {} -s {} -w {}\n",
+            quote(account)?,
+            quote(service)?,
+            quote(&body)?
+        ))
+    }
+
+    pub(super) fn line_fits(line: &str, headroom: usize) -> bool {
+        line.len() + headroom <= MAX_LINE
+    }
+
+    pub fn check_fits(service: &str, credentials: &Value) -> Result<(), String> {
+        let line = update_command(service, &account(service)?, credentials)?;
+        if line_fits(&line, RENEWAL_HEADROOM) {
+            Ok(())
+        } else {
+            Err("login token expired - run `claude` once to refresh it".into())
+        }
+    }
+
+    pub fn save(service: &str, credentials: &Value) -> Result<(), String> {
+        let failed = || "could not save Claude login to the macOS Keychain".to_string();
+        let line = update_command(service, &account(service)?, credentials)?;
+        if !line_fits(&line, 0) {
+            return Err(failed());
+        }
+        let mut child = Command::new(SECURITY)
+            .arg("-i")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|_| failed())?;
+        let written = child
+            .stdin
+            .take()
+            .ok_or_else(failed)
+            .and_then(|mut stdin| stdin.write_all(line.as_bytes()).map_err(|_| failed()));
+        let status = child.wait().map_err(|_| failed())?;
+        written?;
+        if !status.success() {
+            return Err(failed());
+        }
+        // `security -i` reports success even when it truncated the line.
+        if load(service)? != *credentials {
+            return Err(failed());
+        }
+        Ok(())
+    }
 }
 
 fn token_from_credentials(json: &Value, now: DateTime<Utc>) -> Result<String, String> {
@@ -85,12 +306,16 @@ fn token_from_credentials(json: &Value, now: DateTime<Utc>) -> Result<String, St
     Ok(token.to_string())
 }
 
-fn read_token_at(path: &Path, now: DateTime<Utc>) -> Result<String, String> {
-    token_from_credentials(&read_credentials(path)?, now)
+fn read_token_from(store: &Store, now: DateTime<Utc>) -> Result<String, String> {
+    token_from_credentials(&store.load()?, now)
 }
 
-fn refresh_token_at(path: &Path, token_url: &str, now: DateTime<Utc>) -> Result<String, String> {
-    let mut credentials = read_credentials(path)?;
+fn refresh_token_from(
+    store: &Store,
+    token_url: &str,
+    now: DateTime<Utc>,
+) -> Result<String, String> {
+    let mut credentials = store.load()?;
     if let Ok(token) = token_from_credentials(&credentials, now) {
         return Ok(token);
     }
@@ -99,6 +324,7 @@ fn refresh_token_at(path: &Path, token_url: &str, now: DateTime<Utc>) -> Result<
         .filter(|value| !value.is_empty())
         .ok_or("Claude Code login expired - run `claude` to sign in again")?
         .to_string();
+    store.check_can_save(&credentials)?;
     let client = reqwest::blocking::Client::builder()
         .timeout(Duration::from_secs(20))
         .build()
@@ -114,7 +340,7 @@ fn refresh_token_at(path: &Path, token_url: &str, now: DateTime<Utc>) -> Result<
         .map_err(|_| "could not renew Claude Code login".to_string())?;
     if !response.status().is_success() {
         // Claude may have refreshed the same login while our request was in flight.
-        if let Ok(current) = read_credentials(path) {
+        if let Ok(current) = store.load() {
             if current["claudeAiOauth"]["refreshToken"] != refresh {
                 return token_from_credentials(&current, Utc::now());
             }
@@ -139,7 +365,7 @@ fn refresh_token_at(path: &Path, token_url: &str, now: DateTime<Utc>) -> Result<
         .filter(|v| *v > 0)
         .ok_or("invalid Claude login renewal response")?;
     // Preserve any newer login written by Claude while the network request ran.
-    let current = read_credentials(path)?;
+    let current = store.load()?;
     if current["claudeAiOauth"]["refreshToken"] != refresh {
         return token_from_credentials(&current, Utc::now());
     }
@@ -147,32 +373,17 @@ fn refresh_token_at(path: &Path, token_url: &str, now: DateTime<Utc>) -> Result<
     credentials["claudeAiOauth"]["refreshToken"] = Value::String(next_refresh.into());
     credentials["claudeAiOauth"]["expiresAt"] =
         Value::from((Utc::now() + chrono::Duration::seconds(expires_in)).timestamp_millis());
-    let body = serde_json::to_vec(&credentials).map_err(|_| "could not save Claude login")?;
-    let temporary = path.with_extension(format!("burnbar-{}.tmp", std::process::id()));
-    let saved = (|| -> std::io::Result<()> {
-        use std::io::Write;
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&temporary)?;
-        file.write_all(&body)?;
-        file.sync_all()?;
-        std::fs::rename(&temporary, path)
-    })();
-    if saved.is_err() {
-        let _ = std::fs::remove_file(&temporary);
-    }
-    saved.map_err(|_| "could not save Claude login")?;
+    store.save(&credentials)?;
     Ok(access.into())
 }
 
 /// Read the OAuth token Claude Code stores after `claude` login.
 pub fn read_token() -> Result<String, String> {
-    let path = credentials_path();
+    let store = credentials_store();
     let now = Utc::now();
-    match read_token_at(&path, now) {
+    match read_token_from(&store, now) {
         Ok(token) => Ok(token),
-        Err(err) if err.contains("expired") => refresh_token_at(&path, TOKEN_URL, now),
+        Err(err) if err.contains("expired") => refresh_token_from(&store, TOKEN_URL, now),
         Err(err) => Err(err),
     }
 }
@@ -484,22 +695,23 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("burnbar-claude-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join(".credentials.json");
+        let store = Store::File(path.clone());
         std::fs::write(
             &path,
             br#"{"claudeAiOauth":{"accessToken":"tok","expiresAt":0}}"#,
         )
         .unwrap();
-        assert_eq!(read_token_at(&path, Utc::now()).unwrap(), "tok");
+        assert_eq!(read_token_from(&store, Utc::now()).unwrap(), "tok");
         std::fs::write(
             &path,
             br#"{"claudeAiOauth":{"accessToken":"tok","expiresAt":1}}"#,
         )
         .unwrap();
-        assert!(read_token_at(&path, Utc::now())
+        assert!(read_token_from(&store, Utc::now())
             .unwrap_err()
             .contains("expired"));
         std::fs::write(&path, br#"{"claudeAiOauth":{}}"#).unwrap();
-        assert!(read_token_at(&path, Utc::now())
+        assert!(read_token_from(&store, Utc::now())
             .unwrap_err()
             .contains("no OAuth token"));
         let _ = std::fs::remove_dir_all(&dir);
@@ -541,7 +753,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join(".credentials.json");
         std::fs::write(&path, br#"{"other":"keep","claudeAiOauth":{"accessToken":"old-access","refreshToken":"old-refresh","expiresAt":1}}"#).unwrap();
-        let token = refresh_token_at(&path, &url, Utc::now()).unwrap();
+        let token = refresh_token_from(&Store::File(path.clone()), &url, Utc::now()).unwrap();
         server.join().unwrap();
         let updated = read_credentials(&path).unwrap();
         assert_eq!(token, "new-access");
@@ -551,5 +763,87 @@ mod tests {
             updated["claudeAiOauth"]["expiresAt"].as_i64().unwrap() > Utc::now().timestamp_millis()
         );
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn keychain_secret_is_read_as_text_or_hex() {
+        let json = r#"{"claudeAiOauth":{"accessToken":"tok"}}"#;
+        let text = keychain::parse_secret(format!("{json}\n").as_bytes()).unwrap();
+        assert_eq!(text["claudeAiOauth"]["accessToken"], "tok");
+        let hex: String = json.bytes().map(|b| format!("{b:02x}")).collect();
+        assert_eq!(keychain::parse_secret(hex.as_bytes()).unwrap(), text);
+        assert!(keychain::parse_secret(b"not json").is_err());
+        assert!(keychain::parse_secret(b"").is_err());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn keychain_account_is_read_from_item_attributes() {
+        let attributes = "keychain: \"/Users/me/Library/Keychains/login.keychain-db\"\n\
+            class: \"genp\"\nattributes:\n    \"acct\"<blob>=\"me\"\n    \
+            \"svce\"<blob>=\"Claude Code-credentials\"\n";
+        assert_eq!(keychain::parse_account(attributes).as_deref(), Some("me"));
+        assert_eq!(keychain::parse_account("attributes:\n"), None);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn keychain_update_command_quotes_every_argument() {
+        let credentials = serde_json::json!({"claudeAiOauth": {"accessToken": "a\"b\\c"}});
+        let line = keychain::update_command("svc", "me", &credentials).unwrap();
+        assert_eq!(
+            line,
+            "add-generic-password -U -a \"me\" -s \"svc\" -w \
+             \"{\\\"claudeAiOauth\\\":{\\\"accessToken\\\":\\\"a\\\\\\\"b\\\\\\\\c\\\"}}\"\n"
+        );
+        assert!(keychain::quote("two\nlines").is_err());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn keychain_lines_longer_than_security_accepts_are_refused() {
+        assert!(keychain::line_fits(&"a".repeat(3000), 512));
+        assert!(!keychain::line_fits(&"a".repeat(3600), 512));
+        assert!(!keychain::line_fits(&"a".repeat(4100), 0));
+    }
+
+    /// Creates and deletes a throwaway item in the login Keychain:
+    /// `cargo test -p burnbar-core -- --ignored keychain_round_trip`.
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore = "writes to the login Keychain"]
+    fn keychain_round_trip_preserves_credentials() {
+        use std::process::Command;
+        let service = format!("burnbar-test-{}", std::process::id());
+        let user = std::env::var("USER").unwrap();
+        let created = Command::new("/usr/bin/security")
+            .args([
+                "add-generic-password",
+                "-a",
+                &user,
+                "-s",
+                &service,
+                "-w",
+                "{}",
+            ])
+            .status()
+            .unwrap();
+        assert!(created.success());
+        let store = Store::Keychain(service.clone());
+        let credentials = serde_json::json!({
+            "other": "keep \"quoted\" \\ text",
+            "claudeAiOauth": {"accessToken": "tok", "refreshToken": "ref", "expiresAt": 0}
+        });
+        let saved = store.save(&credentials);
+        let loaded = store.load();
+        let _ = Command::new("/usr/bin/security")
+            .args(["delete-generic-password", "-a", &user, "-s", &service])
+            .output();
+        saved.unwrap();
+        assert_eq!(loaded.unwrap(), credentials);
+        assert!(read_token_from(&store, Utc::now())
+            .unwrap_err()
+            .contains("no Claude Code login"));
     }
 }
