@@ -217,8 +217,13 @@ fn setup(
     apply_hotkey(app.handle(), hotkey);
 
     #[cfg(target_os = "macos")]
-    if macos_notifications::available() {
-        macos_notifications::request_permission();
+    {
+        // A menu bar app: no Dock icon and no app menu. Info.plist sets
+        // LSUIElement for the bundle; this covers unbundled `cargo run` builds.
+        app.set_activation_policy(tauri::ActivationPolicy::Accessory);
+        if macos_notifications::available() {
+            macos_notifications::request_permission();
+        }
     }
 
     let handle = app.handle().clone();
