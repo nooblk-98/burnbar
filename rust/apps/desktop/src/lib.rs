@@ -215,6 +215,9 @@ fn setup(
 
     #[cfg(target_os = "macos")]
     {
+        // A menu bar app: no Dock icon and no app menu. Info.plist sets
+        // LSUIElement for the bundle; this covers unbundled `cargo run` builds.
+        app.set_activation_policy(tauri::ActivationPolicy::Accessory);
         let _ = app.notification().request_permission();
     }
 
