@@ -87,6 +87,7 @@ impl Store {
 
     /// Checked before a renewal: renewing replaces the refresh token, so it
     /// must not start unless the renewed login can be saved.
+    #[cfg_attr(not(target_os = "macos"), allow(unused_variables))]
     fn check_can_save(&self, credentials: &Value) -> Result<(), String> {
         match self {
             Store::File(_) => Ok(()),
