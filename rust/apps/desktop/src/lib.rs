@@ -4,6 +4,9 @@
 //! same commands, tray menu and UI; Tauri supplies the native window, tray and
 //! notification implementations per platform.
 
+#[cfg(target_os = "macos")]
+mod macos_notifications;
+
 use burnbar_core::alerts::reset_text;
 use burnbar_core::config::Config;
 use burnbar_core::service::{RefreshReport, Service};
@@ -218,7 +221,9 @@ fn setup(
         // A menu bar app: no Dock icon and no app menu. Info.plist sets
         // LSUIElement for the bundle; this covers unbundled `cargo run` builds.
         app.set_activation_policy(tauri::ActivationPolicy::Accessory);
-        let _ = app.notification().request_permission();
+        if macos_notifications::available() {
+            macos_notifications::request_permission();
+        }
     }
 
     let handle = app.handle().clone();
@@ -824,7 +829,13 @@ fn apply_tray_setting(app: &AppHandle, id: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Shows a system notification. Every BurnBar notice goes through here.
 fn notify(app: &AppHandle, title: &str, body: &str) {
+    #[cfg(target_os = "macos")]
+    if macos_notifications::available() {
+        macos_notifications::show(title, body);
+        return;
+    }
     let _ = app.notification().builder().title(title).body(body).show();
 }
 
@@ -859,11 +870,17 @@ fn handle_tray_menu(app: &AppHandle, id: &str) {
         }
         "about" => show_dialog_window(app, "open-about", 380.0, 360.0),
         "check-updates" => check_updates_from_tray(app.clone()),
-        "test-notification" => notify(
-            app,
-            "BurnBar test notification",
-            "Notifications are working.",
-        ),
+        "test-notification" => {
+            notify(
+                app,
+                "BurnBar test notification",
+                "Notifications are working.",
+            );
+            #[cfg(target_os = "macos")]
+            if macos_notifications::available() {
+                macos_notifications::open_settings_if_denied();
+            }
+        }
         "snooze:30" | "snooze:60" => {
             let minutes = id[7..].parse().unwrap_or(30);
             if let Ok(mut service) = app.state::<AppState>().service() {
@@ -1175,12 +1192,7 @@ fn refresh(app: &AppHandle) {
 
     if alerts_enabled && !quiet {
         for notice in &report.alerts {
-            let _ = app
-                .notification()
-                .builder()
-                .title(&notice.title)
-                .body(&notice.body)
-                .show();
+            notify(app, &notice.title, &notice.body);
         }
     }
 
@@ -1201,12 +1213,7 @@ fn refresh(app: &AppHandle) {
             })
             .collect();
         if native_notices {
-            let _ = app
-                .notification()
-                .builder()
-                .title("BurnBar usage milestone")
-                .body(lines.join("\n"))
-                .show();
+            notify(app, "BurnBar usage milestone", &lines.join("\n"));
         } else {
             show_popup(app, popup_seconds);
         }
@@ -1262,15 +1269,14 @@ fn start_update_check(app: AppHandle) {
             url: release.url,
             available: true,
         };
-        let _ = app
-            .notification()
-            .builder()
-            .title("BurnBar update available")
-            .body(format!(
+        notify(
+            &app,
+            "BurnBar update available",
+            &format!(
                 "Version {} is available. Open the tray menu for options.",
                 release.version
-            ))
-            .show();
+            ),
+        );
         let _ = app.emit("update-available", info);
     });
 }
